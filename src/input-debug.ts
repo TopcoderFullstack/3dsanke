@@ -67,6 +67,10 @@ let prevTickT: number | null = null
  * 已经停),不打断游戏流程。
  */
 export function logEvent(type: EventType, detail: Record<string, unknown>) {
+  // /__debug_log 是 vite dev server 的中间件,线上没有 —— 生产环境直接短路,
+  // 否则每个事件都 POST 出一条 404
+  if (!import.meta.env.DEV) return
+
   const now = performance.now()
   if (firstT === null) firstT = now
 
@@ -102,6 +106,7 @@ export function logEvent(type: EventType, detail: Record<string, unknown>) {
 
 /** 清空当前日志目录(删所有历史 + 新开一份) —— 给 F2 按键用 */
 export function clearLog() {
+  if (!import.meta.env.DEV) return
   firstT = null
   prevT = null
   prevTickT = null
