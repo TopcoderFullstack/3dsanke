@@ -19,6 +19,7 @@
 import * as THREE from 'three'
 import { GRID_SIZE, cellToWorldX, cellToWorldZ } from './grid'
 import { colors } from './theme'
+import { gsap, FOOD_RELOCATE } from './effects'
 
 // === 食物主体球 =============================================================
 const FOOD_RADIUS = 0.4
@@ -124,6 +125,7 @@ export function createFood(): Food {
     ball.position.y = FOOD_BASE_Y
   }
 
+  // 仅放位置,不带动效 —— 给 reset (开局 / 重置) 用。
   function pickRandomPosition(forbidden: (col: number, row: number) => boolean) {
     // 尝试上限 —— 棋盘太满时不死循环
     for (let attempt = 0; attempt < 400; attempt++) {
@@ -136,6 +138,29 @@ export function createFood(): Food {
     }
     // 极端情况:实在找不到合法位置,接受随机一个
     placeAt(Math.floor(Math.random() * GRID_SIZE), Math.floor(Math.random() * GRID_SIZE))
+  }
+
+  // 动效 5:换位 = shrink → 切位置 → pop。给 randomMove (蛇吃到食物) 用。
+  // 用 gsap.timeline 把两段串起来,中间 onComplete 立即 placeAt 切位置 ——
+  // 玩家看到的是【老位置的食物收缩消失,新位置的食物弹出】。
+  function relocateWithAnimation(forbidden: (col: number, row: number) => boolean) {
+    const tl = gsap.timeline({ overwrite: 'auto' })
+    tl.to(group.scale, {
+      x: FOOD_RELOCATE.shrink.scale,
+      y: FOOD_RELOCATE.shrink.scale,
+      z: FOOD_RELOCATE.shrink.scale,
+      duration: FOOD_RELOCATE.shrink.duration,
+      ease: FOOD_RELOCATE.shrink.ease,
+    })
+    // 切位置:scale 已经 ≈ 0,玩家看不到,所以瞬间换格不显眼
+    tl.call(() => pickRandomPosition(forbidden))
+    tl.to(group.scale, {
+      x: FOOD_RELOCATE.pop.scale,
+      y: FOOD_RELOCATE.pop.scale,
+      z: FOOD_RELOCATE.pop.scale,
+      duration: FOOD_RELOCATE.pop.duration,
+      ease: FOOD_RELOCATE.pop.ease,
+    })
   }
 
   function update(elapsedTime: number) {
@@ -201,8 +226,8 @@ export function createFood(): Food {
     mesh: group,
     getPosition: () => ({ col, row }),
     wouldEatAt: (c, r) => c === col && r === row,
-    randomMove: pickRandomPosition,
-    reset: pickRandomPosition,
+    randomMove: relocateWithAnimation, // 蛇吃食物时 -> 带动效
+    reset: pickRandomPosition,         // 重置 -> 不带动效,立即就位
     update,
   }
 }

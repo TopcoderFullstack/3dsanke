@@ -1,99 +1,106 @@
-# Step 14 · 15 档速度调节 + 调试埋点
+# Step 16 · 天气系统:太阳 / 云 / 雨
 
-> **这一步做什么**:把蛇的移动节拍变成一个可调旋钮 —— 15 档,从 200ms/步
-> (最慢)到 60ms/步(最快),每档间隔 10ms。屏幕底部一排"音量条"风格按钮
-> 实时切换。同时埋下一套【调试日志】基础设施,把按键 / tick 节拍精确写到磁盘,
-> 方便诊断"按键密度 vs 节拍"这种时序问题。
+> **这一步做什么**:把"天空"从一片静态背景升级成会动的天气系统:
 >
-> **运行后你能看到**:屏幕底部居中一排 15 个小竖条,点击哪一格蛇的移动速度
-> 立刻变成对应的档位。默认启动在第 1 档(最慢)。开发者按 F2 清空 debug.log,
-> 项目根目录会有一份 debug.log 持续追加按键/tick 事件,看时序一目了然。
+>   - **太阳** 沿斜轨东升西落,2 分钟一个周期,带动场景阴影实时移动
+>   - **云** 一直在天上飘,统一【风向】(东偏南风),每朵云速度不同
+>   - **雨** 每个昼夜周期 25% 概率下一场,持续 20~30 秒
+>   - **多云联动**:雨来时云变多 + 已有云变黑 + 环境光变暗,雨停反向
+>
+> **运行后你能看到**:慢慢转动的太阳投出实时的阴影,云慢慢飘过棋盘,
+> 偶尔(平均每 8 分钟一次)开始下雨 —— 那时整个天空会暗下来,雨丝从天而降,
+> 持续 20-30 秒后回归晴天。
 
-## 为什么不是常量,而是 15 档
+## 设计骨架
 
-step-13 之前 tick 间隔写死在 `clock.ts` 默认值里(1/6 ≈ 167ms),意味着每次想
-试不同速度都得改代码。这一步把它**变成运行时状态** —— 玩家也能调,
-开发者也能调,而且能直接看到不同档位的手感差异。
+### 1. 模块拆分
 
-15 档 / 等差 10ms 是反复试出来的甜区:
-  · 200ms 起步:新手友好,跟经典 Nokia 贪吃蛇接近
-  · 每档差 10ms ≈ 5%,人眼能察觉但不至于突兀
-  · 顶档 60ms:手指要跟上,但仍然可玩
+| 文件 | 职责 | 依赖 |
+|---|---|---|
+| [sun.ts](src/sun.ts) | 太阳 mesh(核心 + 光晕)+ 斜轨道运动 + 同步 directional light | lighting |
+| [clouds.ts](src/clouds.ts) | 云团 mesh 集合 + 风向 + 速度差异 + 增减 API + setDarkness | — |
+| [rain.ts](src/rain.ts) | LineSegments 雨丝 + 启停 + wrap-around | — |
+| [weather.ts](src/weather.ts) | 天气状态机:晴/雨切换 + 联动 clouds/rain/ambient | clouds + rain + ambient |
 
-## 实现要点
+main.ts 只负责【接线】 + 在 animate 里调每个模块的 update。
 
-### 1. speed.ts — 15 档常量 + EventTarget 状态机
+### 2. 太阳轨道
 
-完全照搬 `theme.ts` 的模板:
-
-```ts
-export const SPEED_TIERS = [200, 190, 180, ...60]  // 单位 ms
-let currentTier = 1                                 // 1-indexed
-const bus = new EventTarget()
-
-export function setTier(t: number)         // 派发 'speed-change'
-export function onSpeedChange(fn: () => void)
-export function currentIntervalSec(): number
+斜半圆,从棋盘东南角 (+X +Z) 升起,过天顶(y = 16),落到西北 (-X -Z)。
+```
+y = sin(t·π) · TOP_Y          (t ∈ [0, 1] 一个周期)
+x = cos(t·π) · ORBIT_RADIUS / √2 + center.x
+z = cos(t·π) · ORBIT_RADIUS / √2 + center.z
 ```
 
-localStorage 持久化键 `'speedTier'` —— 刷新页面保留上次选择。
+t = 0 是日出,t = 0.5 是正午,t = 1 是日落。再下个周期太阳又从 t = 0 开始。
 
-### 2. speed-bar.ts — 底部 15 格 UI
+每帧 `sun.update(elapsed)` 算 t、设位置,同时把 `lighting.directional.position`
+copy 过去 —— **场景里所有物体的阴影会跟着太阳实时移动**。
 
-屏幕底部水平居中,15 个 `8×24px` 小竖条,每格代表一档。视觉:
-  · 未选中档位 + 未到达档位:30% 不透明
-  · 已到达档位(≤ currentTier):80% 不透明
-  · 当前选中那一档:100% 不透明 + 白色高亮边
+### 3. 云的飘动
 
-这样视觉上像一个【音量条】,玩家一眼能看出"我现在在第几档,后面还有多少档可选"。
+全场云**共享**一个风向单位向量 `(1, 0, 0.3).normalize()` —— 东偏南方向。
+每朵云有自己的 `speedMul ∈ [0.5, 1.5]`,让快慢错落,看着自然。
 
-### 3. main.ts 接线
+云飘出 `CLOUD_HALF_EXTENT`(棋盘半边长)以外 → 从对面 wrap 回来,云永远在视野里。
 
-```ts
-import { onSpeedChange, currentIntervalSec } from './speed'
-import { createSpeedBar } from './speed-bar'
+每朵云 = `THREE.Group` 包 3-5 个白色球(`SphereGeometry`),不规则堆叠。
+每朵云用【独立的 material 实例】 —— 这样 setDarkness 能让单朵云独立变色。
 
-clock.setInterval(currentIntervalSec())          // 启动时拍一次
-onSpeedChange(() => clock.setInterval(currentIntervalSec()))  // 切档自动跟
-createSpeedBar()                                 // 挂 UI
+### 4. 雨的实现:LineSegments
+
+1000 条雨丝,每条 = 2 个顶点(上 + 下)的短线段(`THREE.LineSegments`)。
+`LineBasicMaterial` 半透明亮蓝白。每帧把所有顶点 y 减少(速度 18 单位/秒,
+±4 随机扰动),落到地面就 wrap 到顶部 + 重置 xz —— 视觉上是【无限密集】的雨。
+
+为什么不用 Points:Points 只能画圆点,没有"雨丝方向感"。
+
+`mesh.frustumCulled = false` —— 雨丝覆盖大区域,bbox 计算不值得。
+
+### 5. 天气状态机
+
+```
+       ┌──────────────────────────────────┐
+       │ 每周期翻越点:roll 25% 概率       │
+       │                                  ▼
+   clear ─────────────────────────────► rainy
+       ▲                                  │
+       │  rainy 持续 20-30s 后回去        │
+       └──────────────────────────────────┘
 ```
 
-clock 内部 `setInterval(sec)` 早就有了(预留多步),这一步终于有人用它。
+进入 rainy 时同时触发:
+  - `rain.start()`
+  - `clouds.addClouds(5)` 加 5 朵
+  - `clouds.setDarkness(0 → 1)` —— 1.5s gsap 过渡到深灰
+  - `ambient.intensity 0.75 → 0.4` —— 同步 gsap 过渡变暗
 
-### 4. 调试日志 — vite-plugin + input-debug.ts
+退出 rainy 时反向。
 
-`vite.config.ts` 注册一个本地插件 `debugLogPlugin`:
-  · 在 dev server 上挂 `POST /__debug_log` 路由
-  · 启动时新建 `debug-logs/<ISO timestamp>.log`,追加 POST 进来的事件
-  · 单文件 ≥ 10000 行就 rotate 到新文件(文件名是新时间戳)
-  · 目录里超过 100 份历史就删最老的(按文件名 = 时间戳排)
-  · 还提供 `POST /__debug_log/clear` 一键清空整个目录 + 新开一份
+**周期翻越**用 `sun.getCycleProgress()` 比上一帧小这个简单条件判定,
+跟太阳天然同步。
 
-`src/input-debug.ts` 提供 `logEvent('TYPE', { ... })` 接口,内部 `fetch` 到
-那个 endpoint。客户端 → vite middleware → fs.appendFileSync,日志真的落到
-磁盘上 —— 不靠 console、不靠下载,bug 复现后打开 `debug-logs/` 里最新那份
-`.log` 看时序。
+### 6. gsap 过渡
 
-八种事件类型:
-  生命周期(锚点):
-    · `SESSION_START` :clock.start() —— 一局开始,detail 含上一个状态
-    · `SESSION_END`   :clock.stop()  —— 一局结束,detail 含 reason(如 snake-died)
-    · `PAUSE`         :clock 进入 paused
-    · `RESUME`        :clock 从 paused 恢复 running
-  节拍 / 按键:
-    · `KEY`           :keydown 进入 input-controller(方向键)
-    · `TICK_KEY`      :按键路径主动调 snake.tick()
-    · `TICK_AUTO`     :clock 自动累计到 interval 触发 onTick
-    · `RESTART`       :clock.restartInterval() 把 acc 清零
+`clouds.setDarkness` 是函数不是属性,gsap 不能直接 tween。用一个中转状态对象:
 
-埋点位置:
-  · `clock.ts`            → start/stop/togglePause/pause/resume 自动埋
-  · `input-controller.ts` → 在 onDirection 分发前记 KEY
-  · `main.ts`             → 按键路径调 tick 前记 TICK_KEY
+```ts
+const darkenState = { t: 0 }
+gsap.to(darkenState, {
+  t: 1,
+  duration: 1.5,
+  ease: 'sine.inOut',
+  onUpdate: () => clouds.setDarkness(darkenState.t),
+})
+```
 
-按 F2 清空整个 `debug-logs/` 目录、新开一份从零开始。
+这是 gsap 给任意状态加过渡的通用套路。
 
-> `debug-logs/` 在 `.gitignore` 里,不会进仓库。
+## 拖拽功能去掉了
+
+step-15 之前太阳可以鼠标拖动(`sun-drag.ts`)。step-16 太阳要自动走,
+拖拽就矛盾了,所以彻底删掉。`main.ts` 也不再需要 `controls` 引用做 raycaster。
 
 ## 运行
 
@@ -102,23 +109,16 @@ pnpm install
 pnpm dev
 ```
 
-打开 dev server 终端 + 浏览器 console,各会有一行 sink 就绪提示:
-```
-# dev server stdout
-[debug-log] sink ready -> .../step-14-speed-tiers/debug-logs/<ISO>.log
-[debug-log]   rotate=10000 lines, keep=100 files
+启动后立刻能看到:
+  - 太阳从东南升起(已经在轨道上某个 t 位置,看启动时机)
+  - 5 朵云在飘,方向一致速度不同
+  - 蛇 / 食物 / 障碍物 / 镜头模式 / 调速 / GSAP 动效全部保留
 
-# 浏览器 console
-[input-debug] installed — press F2 to clear debug.log
-```
-
-复现想诊断的时序后,打开 `debug-logs/` 里最新那份 `.log` 看每条事件的相对时间戳 +
-距上次 tick 间隔。生命周期事件(`SESSION_START` / `SESSION_END` / `PAUSE` /
-`RESUME`)把日志按【局】自然分段,不用后期推断死亡边界。
+等 1~2 个昼夜周期,大概率能遇到一场雨。
 
 ## 留给下一步的问题
 
 碰撞检测散落在 snake、obstacles、food 几个文件里,每帧都遍历整张地图。
 提炼成 `CollisionSpace`,用 `Map` 做 O(1) 查找。
 
-→ Step 15 · 重构①:CollisionSpace(规划中)
+→ Step 17 · 重构①:CollisionSpace(规划中)

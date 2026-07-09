@@ -32,6 +32,7 @@ import { LinkedList, type ListNode } from './linked-list'
 import type { Obstacles } from './obstacles'
 import type { Food } from './food'
 import { createFlowerGroup, type FlowerGroup } from './flower-group'
+import { gsap, killTweensOf, ENTITY_IN, ENTITY_OUT, SNAKE_EAT_WAVE } from './effects'
 
 // 蛇头【前方】这么多格不允许放障碍 —— 避免开局就堵死
 const SPAWN_CLEARANCE = 5
@@ -68,8 +69,16 @@ const EYE_GEO = new THREE.SphereGeometry(0.2, 10, 10)
 //  所以 snake 自己不再需要 camera。)
 export function createSnake(scene: THREE.Scene, obstacles: Obstacles, food: Food) {
   // ---- 共享材质：所有节点复用同一份，主题切换时一次到位 -------------------
+  //
+  // step-15 给 body material 加上 emissive(用蛇身色) + emissiveIntensity 0 —— 默认
+  // 不发光,跟 step-12 视觉一致。吃食物波浪时 gsap 临时把 emissiveIntensity 拉到
+  // SNAKE_EAT_WAVE.emissive.peak,yoyo 一下回 0。
+  // 因为 material 共享,所有节点会【同时】闪光 —— 跟"按节延迟"的 scale 波浪
+  // 配合,综合效果仍然清晰:scale 错开 = 波浪扩散,emissive 同闪 = 整条都被点亮。
   const bodyMaterial = createThemedMaterial(THREE.MeshStandardMaterial, () => ({
     color: colors().snakeColor,
+    emissive: colors().snakeColor,
+    emissiveIntensity: 0,
     flatShading: true,
   }))
   const mouthMaterial = createThemedMaterial(THREE.MeshStandardMaterial, () => ({
@@ -91,7 +100,15 @@ export function createSnake(scene: THREE.Scene, obstacles: Obstacles, food: Food
   // ---- 构造单个节点的 mesh ----------------------------------------------
   // isHead: true 才装眼睛和嘴 + 头顶小花
   // withDirectionTail: true 才装屁股那片方向尾
-  function createNodeMesh(opts: { isHead: boolean; withDirectionTail: boolean }) {
+  // playInAnimation: 创建后是否立即播一次入场弹性(scale 0 → 1)。
+  //   【默认 false】 —— 因为 tick 时每格都会重建蛇头 mesh,如果默认 true 会让
+  //   蛇头每走一格都"弹一下",视觉嘈杂且动画会跨格子。
+  //   只有【开局/重置时建初始三节】这种"真有节点被创造出来"的场景才显式传 true。
+  function createNodeMesh(opts: {
+    isHead: boolean
+    withDirectionTail: boolean
+    playInAnimation?: boolean
+  }) {
     const group = new THREE.Group()
 
     // 头体：所有节点都有
@@ -137,6 +154,17 @@ export function createSnake(scene: THREE.Scene, obstacles: Obstacles, food: Food
       group.add(directionTailMesh)
     }
 
+    // 动效 2:入场弹性 —— 新节点 scale 从 0 弹到 1。
+    // gsap.from 会把当前 scale 临时设到 ENTITY_IN.x/y/z (= 0),然后 tween 回当前
+    // 实际值(= 1)。所以视觉上是【砰一下冒出来】。
+    //
+    // 【固定 2 秒】 —— 跟原项目一致,不随档位变化。开局/重置时玩家本来就在
+    // 看场景,慢档下 2s 弹性显得更优雅,快档下虽然会跨几个 tick,但开局玩家
+    // 还没按键,不会有视觉冲突。
+    if (opts.playInAnimation === true) {
+      gsap.from(group.scale, ENTITY_IN)
+    }
+
     return { group, directionTailMesh }
   }
 
@@ -174,11 +202,12 @@ export function createSnake(scene: THREE.Scene, obstacles: Obstacles, food: Food
     const startCol = Math.floor(GRID_SIZE / 2)
     const startRow = Math.floor(GRID_SIZE / 2)
 
-    // 头节点
+    // 头节点 —— 开局这一节要播入场动画(playInAnimation: true)
     const headData: SnakeNode = (() => {
       const { group, directionTailMesh } = createNodeMesh({
         isHead: true,
         withDirectionTail: true,
+        playInAnimation: true,
       })
       container.add(group)
       return {
@@ -194,11 +223,13 @@ export function createSnake(scene: THREE.Scene, obstacles: Obstacles, food: Food
 
     // 其余节点：沿当前方向【反方向】依次摆下去
     // 最后一节(尾巴)不带方向尾，其余带
+    // 这些也是开局/reset 时新生节点 —— 都要播入场动画
     for (let i = 1; i < INITIAL_BODY_LENGTH; i++) {
       const isLast = i === INITIAL_BODY_LENGTH - 1
       const { group, directionTailMesh } = createNodeMesh({
         isHead: false,
         withDirectionTail: !isLast,
+        playInAnimation: true,
       })
       container.add(group)
 
@@ -214,6 +245,51 @@ export function createSnake(scene: THREE.Scene, obstacles: Obstacles, food: Food
     }
   }
   createInitialBody()
+
+  // ---- 动效 1:吃食物波浪 ------------------------------------------------
+  // 从蛇头开始,沿链表【按节延迟 stagger 秒】给每个 group.scale 弹一下,同时
+  // body material 的 emissiveIntensity 闪一下。视觉:
+  //   · scale 错开 = 波浪从头扩散到尾(每节 1 → 1.25 → 1, back.out 超调)
+  //   · emissive 同闪 = 整条蛇被一瞬间点亮再回到默认(0 → peak → 0)
+  //
+  // 【固定时长】 —— 不跟着 tick 节拍变化。吃食物是【事件级反馈】,在任何档位
+  // 下都用同样的视觉节奏(总时长约 0.36s = 0.06 stagger × 4 + 0.12 duration),
+  // 玩家会被波浪短暂吸引,不去注意它跨了几个格子。60ms 快档下波浪能跨 6 个 tick
+  // —— 没关系,它就是奖励反馈。
+  //
+  // overwrite: 'auto' —— 玩家极速吃两个食物不会让 scale 残留 1.25 不复位。
+  function playEatWave() {
+    const { staggerPerNode, scale, emissive } = SNAKE_EAT_WAVE
+
+    // emissive 共享 material,只播一次(整条同闪)
+    gsap.to(bodyMaterial, {
+      emissiveIntensity: emissive.peak,
+      duration: emissive.duration,
+      ease: emissive.ease,
+      yoyo: true,
+      repeat: 1,
+      overwrite: 'auto',
+    })
+
+    // scale 每节独立 + 按位置延迟
+    let cursor: ListNode<SnakeNode> | null = body.head
+    let i = 0
+    while (cursor !== null) {
+      gsap.to(cursor.data.mesh.scale, {
+        x: scale.peak,
+        y: scale.peak,
+        z: scale.peak,
+        duration: scale.duration,
+        ease: scale.ease,
+        yoyo: true,
+        repeat: 1,
+        delay: i * staggerPerNode,
+        overwrite: 'auto',
+      })
+      cursor = cursor.next
+      i++
+    }
+  }
 
   // ---- 键盘 -------------------------------------------------------------
   // --- 方向变更入口:由 main.ts 调用 ----------------------------------------
@@ -267,13 +343,19 @@ export function createSnake(scene: THREE.Scene, obstacles: Obstacles, food: Food
     //
     //    a. 把旧头的 mesh 换成"身体节点" mesh，位置/方向沿用它原来的
     container.remove(oldHead.mesh)
-    const newOldHeadMeshes = createNodeMesh({ isHead: false, withDirectionTail: true })
+    // 默认 playInAnimation = false —— 这是"旧头降级为身体",
+    // 玩家视觉是【头变成身体】,不是新节点冒出。
+    const newOldHeadMeshes = createNodeMesh({
+      isHead: false,
+      withDirectionTail: true,
+    })
     container.add(newOldHeadMeshes.group)
     oldHead.mesh = newOldHeadMeshes.group
     oldHead.directionTailMesh = newOldHeadMeshes.directionTailMesh
     syncNodeTransform(oldHead) // 用旧头自己保留的 col/row/direction 重新摆位
 
-    //    b. 建新头节点
+    //    b. 建新头节点 —— 同样默认不播入场。蛇走一格 = 头【挪到】下一格,
+    //    不是头【冒出来】。如果每格都弹一下,动画会跨格、视觉嘈杂。
     const newHeadMeshes = createNodeMesh({ isHead: true, withDirectionTail: true })
     container.add(newHeadMeshes.group)
     const newHead: SnakeNode = {
@@ -302,13 +384,36 @@ export function createSnake(scene: THREE.Scene, obstacles: Obstacles, food: Food
     // 吃到食物时:旧尾仍然是尾,它本来就没方向尾,不需要处理 mesh。
     // 旧的倒数第二节仍然是非尾,它的方向尾保持不变。整条蛇外观正确,只是多了一节。
 
+    // 动效 1:吃食物波浪 —— 整条蛇按节延迟弹一下 + emissive 闪一下
+    if (ate) playEatWave()
+
     return { dead: false, ate }
   }
 
   // ---- reset：清空链表、清场景、重建初始状态 -----------------------------
+  // 动效 3:死亡 / 重置退场 —— 不是【瞬间从 scene remove】,而是【scale 弹回 0】
+  // 1.5 秒后再 remove。同时 killTweensOf 取消所有正在播的 eat wave / 入场动画,
+  // 避免它们跟出场 tween 抢同一个 scale 字段。
+  //
+  // 因为 reset 之后立即 createInitialBody 会创建新蛇,出场动画用旧的 mesh 引用
+  // 异步播完才 remove —— 视觉上是【旧蛇缩成一点消失】同时【新蛇弹出来】,
+  // 两段同时发生,刚好填补"游戏重开"的过渡感。
   function reset() {
-    // 移除所有节点的 mesh
-    body.forEach((node) => container.remove(node.mesh))
+    // 给旧蛇身的每个节点播出场动画 + 杀掉它身上正在播的别的 tween
+    body.forEach((node) => {
+      killTweensOf(node.mesh.scale)
+      // 拷一份 mesh 引用到闭包 —— 因为下面 body.clear() 之后链表节点就不再持有了
+      const meshToRemove = node.mesh
+      gsap.to(meshToRemove.scale, {
+        ...ENTITY_OUT,
+        onComplete: () => container.remove(meshToRemove),
+        overwrite: 'auto',
+      })
+    })
+    // 也清掉共享 body material 的 emissive tween,避免新蛇带着残留的 emissiveIntensity
+    killTweensOf(bodyMaterial)
+    bodyMaterial.emissiveIntensity = 0
+
     body.clear()
 
     // 状态归零

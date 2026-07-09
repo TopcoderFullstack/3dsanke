@@ -1,5 +1,5 @@
 {
-  "name": "step-14-speed-tiers",
+  "name": "step-16-weather",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,6 +12,7 @@
     "vite": "^7.1.7"
   },
   "dependencies": {
+    "gsap": "^3.13.0",
     "three": "^0.184.0"
   }
 }

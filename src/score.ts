@@ -22,6 +22,7 @@ import helvetikerBoldUrl from 'three/examples/fonts/helvetiker_bold.typeface.jso
 import { GRID_CENTER } from './grid'
 import { createThemedMaterial } from './material-factory'
 import { colors } from './theme'
+import { gsap, SCORE_POP } from './effects'
 
 /**
  * 计分牌姿态:
@@ -204,6 +205,23 @@ export async function createScore(): Promise<Score> {
     addOne() {
       value += 1
       dirty = true
+      // 动效 6:加分弹跳 —— 只在【稳态 upright/flat】下播。
+      // 跳过的情形:
+      //   · 正在过渡(poseTransition !== null):scale 被 lerp 写,pop 会被冲掉
+      //   · hud 模式:每帧 mesh.scale.setScalar(target.scale) 强行写,pop 同样会被冲掉
+      // 这种时候本来玩家就在看视觉变化(过渡飞 / 跟着相机),数字 +1 已经够明显
+      if (poseTransition === null && currentPose !== 'hud') {
+        gsap.fromTo(
+          mesh.scale,
+          { x: SCORE_POP.peak, y: SCORE_POP.peak, z: SCORE_POP.peak },
+          {
+            x: 1, y: 1, z: 1,
+            duration: SCORE_POP.duration,
+            ease: SCORE_POP.ease,
+            overwrite: 'auto',
+          },
+        )
+      }
     },
     reset() {
       value = 0

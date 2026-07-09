@@ -20,6 +20,7 @@ import { GRID_SIZE } from './grid'
 import { createRockMesh } from './rock'
 import { createTreeMesh } from './tree'
 import { createFlowerMesh } from './flower'
+import { gsap, OBSTACLE_BATCH_IN } from './effects'
 
 type ObstacleType = 'rock' | 'tree' | 'flower'
 
@@ -139,6 +140,13 @@ export function createObstacles(scene: THREE.Scene): Obstacles {
       list.push(obstacle)
       if (update !== null) animatedList.push(obstacle)
       taken.add(key)
+
+      // 动效 4:障碍物批量入场 —— scale 0 → 当前值,随机延迟让一片障碍【参差出现】。
+      // 不是整齐划一地"砰"全冒出来,看起来更像【自然界本来就在那里】。
+      gsap.from(mesh.scale, {
+        ...OBSTACLE_BATCH_IN.in,
+        delay: Math.random() * OBSTACLE_BATCH_IN.stagger,
+      })
     }
   }
 

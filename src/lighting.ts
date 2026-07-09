@@ -35,7 +35,10 @@ export function createLighting(target: THREE.Vector3): Lighting {
   shadowCam.top = 15
   shadowCam.bottom = -15
   shadowCam.near = 0.5
-  shadowCam.far = 50
+  // far 必须足够大覆盖光源到棋盘的最远距离。step-16 太阳轨道端点距 center
+  // ≈ √(60² + 15² + 80²) ≈ 102,所以 far 设到 150 留出余量。
+  // shadow camera 的远平面 = 光源到能投影到的最远点的距离;太小会让阴影【消失】。
+  shadowCam.far = 150
   shadowCam.updateProjectionMatrix()
 
   const lightHelper = new THREE.DirectionalLightHelper(directional, 1, 0xffaa00)

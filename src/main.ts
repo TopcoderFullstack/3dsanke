@@ -1,22 +1,20 @@
-// Step 14 · 15 档速度调节 + 调试埋点
+// Step 16 · 天气系统
 // -----------------------------------------------------------------------------
-// 在 step-13 的镜头模式之上加两件事:
+// 在 step-15 之上加四件事 —— 让天空"活"起来:
 //
-//   1. 速度可调 —— 蛇的 tick 间隔从写死的 1/6 秒变成 15 档运行时状态。
-//      底部一排 15 个小竖条(speed-bar),点击切档,1 档 200ms,15 档 60ms。
-//      默认启动在 1 档(最慢),localStorage 持久化玩家选择。
+//   1. 太阳:之前那个可拖动小球变成沿【斜半圆轨道】东升西落的真·太阳 ——
+//      自动匀速走,2 分钟一个周期。同时驱动 directional light 位置(阴影跟着动)。
+//      拖拽功能去掉(太阳要自己走)。
 //
-//   2. 调试日志 —— 把按键、自动 tick、按键路径 tick、restartInterval 这些
-//      时序事件实时 fetch 到本地 vite 插件,落盘到项目根 debug.log。
-//      用来诊断"按键密度 vs 节拍"这类时序问题(看不到 console 直接打开文件)。
+//   2. 云:5 朵 + 起始,飘动方向一致(东偏南风),每朵速度不同;飞出区域
+//      wrap 回来,玩家永远能看到云。
 //
-// main.ts 的协调点(相对 step-13):
-//   · 启动时拍一次 clock.setInterval(currentIntervalSec())
-//   · 监听 onSpeedChange → 再次 setInterval(同步刚切到的档位)
-//   · 挂底部 speed-bar UI
-//   · 三个埋点位置:input-controller 记 KEY、main 按键路径记 TICK_KEY、
-//     clock 自己记 TICK_AUTO / RESTART
-//   · 注册 F2 清空 debug.log
+//   3. 雨:1000 条 LineSegments 雨丝。平时藏起来,雨天才显示。
+//
+//   4. 天气状态机:每个昼夜周期 25% 概率下场 20-30 秒的雨 —— 雨来时云
+//      变多 + 已有云变黑 + ambient 变暗,雨停后反向。所有过渡 1.5 秒 gsap。
+//
+// 实现散落在 sun.ts / clouds.ts / rain.ts / weather.ts,main 只负责接线。
 // -----------------------------------------------------------------------------
 
 import * as THREE from 'three'
@@ -25,7 +23,11 @@ import { createScene, bindResize } from './scene'
 import { createCamera } from './camera'
 import { createGround, createGrid } from './world'
 import { createLighting, addLightingToScene } from './lighting'
-import { createSun, enableSunDrag } from './sun-drag'
+import { createSky } from './sky'
+import { createClouds } from './clouds'
+import { createRain } from './rain'
+import { createWeather } from './weather'
+import { createWeatherButtons } from './weather-buttons'
 import { createSnake } from './snake'
 import { createHelpersToggle } from './helpers-toggle'
 import { createThemeButtons } from './theme-buttons'
@@ -47,11 +49,9 @@ const center = new THREE.Vector3(GRID_CENTER, 0, GRID_CENTER)
 // 1. 场景 + 渲染器
 const { scene, renderer } = createScene()
 
-// 2. 相机 controller —— 比 step-12 厚得多:管理 3 种模式 + 缓动过渡
-//    底下其他模块(sun-drag, input-controller, scene resize)只关心 camera 和
-//    controls 本体,所以我们解构出来同样的名字,接口保持兼容。
+// 2. 相机 controller —— 管理 3 种模式 + 缓动过渡
 const cameraController = createCamera(renderer, center)
-const { camera, controls } = cameraController
+const { camera } = cameraController
 
 // 3. 地板 + 网格
 scene.add(createGround())
@@ -61,10 +61,23 @@ scene.add(createGrid())
 const lighting = createLighting(center)
 addLightingToScene(scene, lighting)
 
-// 5. 可拖动的太阳
-const sunMesh = createSun(lighting)
-scene.add(sunMesh)
-enableSunDrag({ sunMesh, lighting, camera, renderer, controls })
+// 5. 天空(昼夜) + 云 + 雨 + 天气
+//
+// 创建依赖链:
+//   sky     不依赖任何东西(管太阳+月亮+方向光位置/颜色/强度)
+//   clouds  不依赖任何东西
+//   rain    不依赖任何东西
+//   weather 依赖 sky(订阅 phase 变化 roll 雨) + clouds + rain + ambient
+//
+// animate 里每帧调:sky.update(elapsed) 推动天体走 + 同步方向光;
+// weather.update(dt) 推进雨天计时(roll 雨的事件由 sky 触发,不在这里)。
+const sky = createSky(lighting, center)
+scene.add(sky.group)
+const clouds = createClouds(5)
+scene.add(clouds.group)
+const rain = createRain()
+scene.add(rain.mesh)
+const weather = createWeather({ sky, clouds, rain, ambient: lighting.ambient })
 
 // 5.5. 外围环境装饰 —— 棋盘外的树/石头/花,不参与碰撞
 const scenery = createScenery()
@@ -196,6 +209,9 @@ createCameraModeButtons(cameraController)
 // 10.6. 底部 15 档速度条
 createSpeedBar()
 
+// 10.65. 右侧天气手动控制(白天/夜晚 + 晴天/雨天)
+createWeatherButtons(sky, weather)
+
 // 10.7. debug:F2 清空 debug.log。日志在 vite-plugin 端落盘到 step-14/debug.log。
 //       不会进生产 build —— vite-plugin 是 apply:'serve',且 fetch 失败静默,所以
 //       prod 时这些 logEvent 调用变成无害的 fetch 网络错误(被 .catch(()=>{}) 吞掉)。
@@ -206,11 +222,8 @@ installDebugKeys()
 bindResize(camera, renderer)
 
 // 12. 渲染循环
-//     新增两件事:
-//       · food.update(elapsed):颜色渐变 + y 浮动 + 粒子旋转 —— 连续动画,
-//         每帧调,而不是按 tick(否则会卡顿)
-//       · obstacles.update(elapsed):花瓣绕动 —— 同理
-//     这两个是【动画】,和 clock 的【游戏逻辑节拍】是两套独立时间。
+//     step-16 新增四个 update —— sun / clouds / rain / weather。
+//     这些跟 clock(游戏逻辑节拍)是【两套独立时间】,所以在 clock.step 之外。
 const renderClock = new THREE.Clock()
 function animate() {
   requestAnimationFrame(animate)
@@ -223,6 +236,12 @@ function animate() {
   scenery.update(elapsed)          // 外围花的花瓣绕动
   snake.updateHeadFlower(elapsed)  // 蛇头小花的花瓣绕动
   score.update(dt)                 // 文字 dirty 时重建几何 + 推进姿态过渡
+
+  // 天气系统:sky 推天体走 + 触发 phase begin 事件;weather 监听事件 roll 雨
+  sky.update(elapsed)
+  clouds.update(dt)
+  rain.update(dt)
+  weather.update(dt)
 
   // 相机控制器统一驱动:free 走 OrbitControls.update,top 锁,
   // follow 每帧按蛇头位置刷新;过渡中 smoothstep 插值。
